@@ -9,7 +9,7 @@
 
 **100% Native C++/CUDA Pure-FP32 3D Volumetric Cloud Radiative Transfer Engine** — a zero-Python GPU replacement for legacy CPU Fortran 3D cloud radiative transfer codes (`SHDOM`, `MYSTIC`), plus an interactive offline WebGL2 3D volumetric viewer.
 
-Reads raw **GOES-19 ABI Level-1B** (`0.64 μm` visible `C02` + `10.3 μm` thermal IR `C13`) NetCDF4/HDF5 granules directly in C++ via `libhdf5` (`0.233 s`), reconstructs parallax-corrected `1024 × 1024 × 64` (`512 × 512 × 16 km`) 3D volumetric cloud extinction grids **100% on GPU in `3.68 ms`** (`1,995×` faster than Python/SciPy), and traces **67.1 million 3D photons in `2.832 s`** on an **NVIDIA GeForce RTX 2070 (8 GB, `sm_75`)** with **`0` GPU FP64 SASS instructions**.
+Reads raw **GOES-19 ABI Level-1B** (`0.64 μm` visible `C02` + `10.3 μm` thermal IR `C13`) NetCDF4/HDF5 granules directly in C++ via `libhdf5` (`0.233 s`), reconstructs parallax-corrected `1024 × 1024 × 64` (`512 × 512 × 16 km`) 3D volumetric cloud extinction grids **100% on GPU in `3.68 ms`**, and traces **67.1 million 3D photons in `2.832 s`** on an **NVIDIA GeForce RTX 2070 (8 GB, `sm_75`)** with **`0` GPU FP64 SASS instructions** (zero Python in the runtime pipeline).
 
 ![cloud3d-gpu 6-Panel GOES-19 Great Lakes Comparison](assets/cloud3d_goes19_comparison.png)
 
@@ -22,8 +22,8 @@ Reads raw **GOES-19 ABI Level-1B** (`0.64 μm` visible `C02` + `10.3 μm` therma
 | **GPU FP64 SASS Audit** | `cuobjdump --dump-sass bin/cloud3d-gpu` | **`0` FP64 ops** | — | 100% pure FP32 + integer DDA (no 1/32× Turing FP64 bottleneck) |
 | **3D vs 1D `trace_sun_tau` Exactness** | Uniform slab `τ = 10, SZA = 45°` | `14.17989` vs `14.17989` | Exact `14.17990` | **`max error = 7 × 10⁻⁶`** |
 | **Homogeneous Slab Conservation** | Uniform cloud `τ = 10, g = 0.85, SZA = 45°` (`262K` phot) | `758 nm: 0.46498 vs 0.46926`<br>`760.6 nm O₂-A: 0.06905 vs 0.06954` | — | `O₂-A diff = 0.70%` (gated Russian Roulette `bounce ≥ 6, w < 0.25`) |
-| **Native C++ GOES-19 HDF5 Read** | `libhdf5` cropped hyperslabs (`1202×731` C02, `311×193` C13) | **`0.233 s`** (C++ host I/O) | `7.34 s` (old Python/SciPy) | Zero Python in runtime |
-| **GPU 3D Parallax + Voxel Build** | `1024 × 1024 × 64` Great Lakes (`2025-06-03 18:32 UTC`), 3D parallax `(-0.25, +1.25) km/km` | **`3.68 ms`** (`k_goes_pass1..3`) | `7.34 s` (old Python/SciPy) | **`1,995×` faster**, `23.4%` cloudy macro-cells |
+| **Native C++ GOES-19 HDF5 Read** | `libhdf5` cropped hyperslabs (`1202×731` C02, `311×193` C13) | **`0.233 s`** (C++ host I/O) | — | 100% native C++ `libhdf5` |
+| **GPU 3D Parallax + Voxel Build** | `1024 × 1024 × 64` Great Lakes (`2025-06-03 18:32 UTC`), 3D parallax `(-0.25, +1.25) km/km` | **`3.68 ms`** (`k_goes_pass1..3`) | — | Pure-FP32 GPU (`23.4%` cloudy macro-cells) |
 | **Full `1024 × 1024` 3D Volumetric RT** | `500 m` resolution, `64 spp` = **`67.1M` 3D photons** | **`2.832 s`** (`23.69M phot/s`) | `1T: 0.080M phot/s`<br>`8T OpenMP: 0.374M phot/s` | **`~296×` vs 1T CPU**<br>**`~63×` vs 8T CPU** |
 | **Native C++ S5P Reader + Pre-Screener** | `--s5p-l1b` + `--skip-clear 1` (3×3 macro-grid cloud mask) | **`0.415 s`** (`8,229 / 11,595` kept) | — | Skips `29.0%` empty clear-sky pixels on cloudy box (`70–90%` on clear scenes) |
 | **Co-Located S5P `O₂-A + O₂-B`** | `8,229` screened TROPOMI px (`1024 spp × 2 [3D+1D]` = `16.9M` phot, Coupled Macro-Grid CRN) | **`1.638 s`** (`10.29M phot/s`) | — | Clear-sky noise **`std(ΔR_758) = 0.00051`** (below TROPOMI noise) |
