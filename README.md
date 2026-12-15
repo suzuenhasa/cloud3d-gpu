@@ -7,108 +7,92 @@
 
 # cloud3d-gpu
 
-**Pure-FP32 CUDA 3D Volumetric Cloud Radiative Transfer Engine** — a ground-up GPU replacement for legacy CPU Fortran 3D cloud radiative transfer codes (`SHDOM`, `MYSTIC`), plus a direct 3D Cloud Radiative Effect correction hook (`--cloud3d`) for [`disamar-gpu`](https://github.com/suzuenhasa/disamar-gpu) Sentinel-5P TROPOMI retrievals.
+**100% Native C++/CUDA Pure-FP32 3D Volumetric Cloud Radiative Transfer Engine** — a zero-Python GPU replacement for legacy CPU Fortran 3D cloud radiative transfer codes (`SHDOM`, `MYSTIC`), plus an interactive offline WebGL2 3D volumetric viewer.
 
-Reconstructs real 3D volumetric cloud extinction grids (`1024 × 1024 × 64` voxels = `512 × 512 × 16 km` at `500 m × 250 m`) directly from raw **GOES-19 ABI Level-1B** (`0.64 μm` visible + `10.3 μm` thermal IR, with exact 3D geostationary ellipsoid parallax correction), traces **67.1 million 3D photons in 2.91 s** on an **NVIDIA GeForce RTX 2070 (8 GB, `sm_75`)** with **0 GPU FP64 instructions**, and exports coupled **3-band** (`O₂-A 758/760.6 nm` + `O₂-B 687/688 nm` + `UV 354/388 nm` with exact 3D Rayleigh + cloud multiple scattering) radiative corrections for all `11,595` co-located Sentinel-5P TROPOMI pixels (`C3DC` v2, `0.79 MB`).
+Reads raw **GOES-19 ABI Level-1B** (`0.64 μm` visible `C02` + `10.3 μm` thermal IR `C13`) NetCDF4/HDF5 granules directly in C++ via `libhdf5` (`0.233 s`), reconstructs parallax-corrected `1024 × 1024 × 64` (`512 × 512 × 16 km`) 3D volumetric cloud extinction grids **100% on GPU in `3.68 ms`** (`1,995×` faster than Python/SciPy), and traces **67.1 million 3D photons in `2.832 s`** on an **NVIDIA GeForce RTX 2070 (8 GB, `sm_75`)** with **`0` GPU FP64 SASS instructions**.
 
-![cloud3d-gpu 6-Panel GOES-19 Great Lakes Comparison & Wired Orbit 39588 A/B Results](assets/cloud3d_goes19_comparison.png)
-
-### Spatial Satellite Comparison: 3-Band `disamar-gpu + cloud3d-gpu` vs ESA `L2__CLOUD` & KNMI `L2__AER_LH`
-
-![Sentinel-5P Orbit 39588 Great Lakes Spatial Render: 3-Band disamar-gpu + cloud3d-gpu vs ESA/KNMI](assets/orbit39588_disamar_cloud3d_vs_knmi.png)
+![cloud3d-gpu 6-Panel GOES-19 Great Lakes Comparison](assets/cloud3d_goes19_comparison.png)
 
 ---
 
 ## Highlights & Verified Benchmarks (NVIDIA RTX 2070, `sm_75`)
 
-| Benchmark / Physics Check | Configuration | RTX 2070 GPU | CPU Baseline (Same Exact DDA) | Result / Verification |
+| Benchmark / Physics Check | Configuration | RTX 2070 GPU | CPU / Legacy Baseline | Result / Verification |
 |---|---|---|---|---|
 | **GPU FP64 SASS Audit** | `cuobjdump --dump-sass bin/cloud3d-gpu` | **`0` FP64 ops** | — | 100% pure FP32 + integer DDA (no 1/32× Turing FP64 bottleneck) |
-| **3D vs 1D `trace_sun_tau` Exactness** | 50,000 random 3D points, `τ = 10`, `SZA = 45°` | `14.17989` vs `14.17989` | Exact `14.17990` | **`max error = 7 × 10⁻⁶`** |
-| **Homogeneous Slab Conservation** | Uniform cloud `τ = 10, g = 0.85, SZA = 45°` (`262K` phot) | `758 nm: 0.46498 vs 0.46881`<br>`760.6 nm O₂-A: 0.06905 vs 0.06935` | — | `O₂-A diff = 0.43%` (gated Russian Roulette `bounce ≥ 6, w < 0.25`) |
-| **Raw-L1B GOES-19 3D Reconstruction** | `1024 × 1024 × 64` Great Lakes (`2025-06-03 18:32 UTC`), 3D parallax (`10 km → +12.4 km N`) | `7.34 s` (Python/SciPy) | Blind check vs GOES-19 L2 `CODC` & ESA `L2__CLOUD` | Blind `COD r = 0.905`; sub-km GOES `cf` vs TROPOMI `r = 0.766` (`N = 11,595`) |
-| **Full `1024 × 1024` 3D Volumetric RT** | `500 m` resolution, `64 spp` = **`67.1M` 3D photons** | **`2.912 s`** (`23.04M phot/s`) | `1T: 0.080M phot/s`<br>`8T OpenMP: 0.374M phot/s` | **`278.9×` vs 1T CPU**<br>**`60.0×` vs 8T CPU** |
-| **Co-Located S5P `O₂-A + O₂-B`** | All **`11,595`** TROPOMI pixels (`1024 spp × 2 [3D+1D]` = `23.7M` phot, Coupled Macro-Grid CRN) | **`1.791 s`** (`13.26M phot/s`) | — | Clear-sky noise **`std(ΔR_758) = 0.00051`** (below TROPOMI noise!) |
-| **Co-Located S5P `UV 354 + 388 nm`** | All **`11,595`** TROPOMI pixels (`1024 spp × 4` = `47.5M` exact 3D Rayleigh+Cloud photons) | **`10.101 s`** (`4.70M phot/s`) | — | Captures ~3.4× UV Rayleigh shadow fill-in; `r(ΔR_388, ΔR_354) = 0.713`; exports `0.79 MB` `C3DC` v2 |
+| **3D vs 1D `trace_sun_tau` Exactness** | Uniform slab `τ = 10, SZA = 45°` | `14.17989` vs `14.17989` | Exact `14.17990` | **`max error = 7 × 10⁻⁶`** |
+| **Homogeneous Slab Conservation** | Uniform cloud `τ = 10, g = 0.85, SZA = 45°` (`262K` phot) | `758 nm: 0.46498 vs 0.46926`<br>`760.6 nm O₂-A: 0.06905 vs 0.06954` | — | `O₂-A diff = 0.70%` (gated Russian Roulette `bounce ≥ 6, w < 0.25`) |
+| **Native C++ GOES-19 HDF5 Read** | `libhdf5` cropped hyperslabs (`1202×731` C02, `311×193` C13) | **`0.233 s`** (C++ host I/O) | `7.34 s` (old Python/SciPy) | Zero Python in runtime |
+| **GPU 3D Parallax + Voxel Build** | `1024 × 1024 × 64` Great Lakes (`2025-06-03 18:32 UTC`), 3D parallax `(-0.25, +1.25) km/km` | **`3.68 ms`** (`k_goes_pass1..3`) | `7.34 s` (old Python/SciPy) | **`1,995×` faster**, `23.4%` cloudy macro-cells |
+| **Full `1024 × 1024` 3D Volumetric RT** | `500 m` resolution, `64 spp` = **`67.1M` 3D photons** | **`2.832 s`** (`23.69M phot/s`) | `1T: 0.080M phot/s`<br>`8T OpenMP: 0.374M phot/s` | **`~296×` vs 1T CPU**<br>**`~63×` vs 8T CPU** |
+| **Native C++ S5P Reader + Pre-Screener** | `--s5p-l1b` + `--skip-clear 1` (3×3 macro-grid cloud mask) | **`0.415 s`** (`8,229 / 11,595` kept) | — | Skips `29.0%` empty clear-sky pixels on cloudy box (`70–90%` on clear scenes) |
+| **Co-Located S5P `O₂-A + O₂-B`** | `8,229` screened TROPOMI px (`1024 spp × 2 [3D+1D]` = `16.9M` phot, Coupled Macro-Grid CRN) | **`1.638 s`** (`10.29M phot/s`) | — | Clear-sky noise **`std(ΔR_758) = 0.00051`** (below TROPOMI noise) |
+| **Co-Located S5P `UV 354 + 388 nm`** | `8,229` screened TROPOMI px (`1024 spp × 4` = `33.7M` 3D Rayleigh+Cloud phot) | **`8.718 s`** (`3.87M phot/s`) | — | Exports `0.56 MB` 3-band `C3DC` v2 table |
 
 ---
 
-## Architecture: How It Beats Legacy CPU 3D RT by 263× on a 2018 GPU
+## Architecture: How It Runs End-to-End Without Python
 
-1. **Two-Level L2-Resident Macro-Grid DDA (`64 × 64 × 16` = `256 KB`):**
-   Each macro-voxel stores `β_maj = max(β_ext)` over a `16 × 16 × 4` fine-voxel block. Photons traverse clear sky in a single macro-step via exact integer **Amanatides–Woo 3D DDA** with synchronized `(ix, iy, iz, tmx, tmy, tmz)` empty-cell skipping, and switch to **Woodcock null-collision delta-tracking** inside cloudy macro-cells.
-2. **Correlated Equivalence-Theorem Simultaneous O₂-A Path-Length RT:**
-   Every scattered photon simultaneously accumulates its exact **758 nm continuum** weight AND its **760.6 nm O₂-A absorption core** weight using analytic hydrostatic Lorentz-broadened O₂ path integrals (`o2a_seg_tau`) along each 3D trajectory — capturing the real 3D photon path-length shortening/lengthening (Panel E: `ΔR_O2A / ΔR_cont = 0.41` vs `1:1`) that distorts 1D cloud/aerosol height retrievals.
-3. **Coupled Plane-Parallel Macro-Grid CRN for Exact `ΔR_3D = R_3D − R_1D`:**
-   In `k_render_s5p_footprints` (O₂-A + O₂-B) and `k_render_s5p_footprints_uv` (354 + 388 nm), each photon `s` marches 3D and 1D trajectories through the **identical virtual `(mx, my, mz)` macro-cell grid** using the exact same PRNG seed (exploiting plane-parallel translational invariance in 1D mode while locking medium lookups to `(ix_lock, iy_lock)`). This crushes clear-sky Monte Carlo noise to `std(ΔR_758) = 0.00051` and cuts UV Rayleigh spectral slope noise `3.3×` (`std(ΔR_354 − ΔR_388) = 0.00336`).
-4. **Warp-Coherent Chunked Dispatch:**
-   Splitting `64 spp` into `16` z-grid chunks of `4 spp` keeps warps tightly synchronized across heterogeneous broken-cloud vs clear-sky boundaries.
+1. **Native `libhdf5` GOES-19 & S5P Readers (`src/goes19_hdf5_cuda.cuh`):**
+   Opens raw GOES-19 ABI `C02`/`C13` NetCDF4 files directly via `libhdf5` hyperslab reads (reading only the target bounding box + 30 km parallax margin) and builds the `1024 × 1024 × 64` 3D cloud extinction grid and `64 × 64 × 16` macro-grid majorant entirely in GPU VRAM across three pure-FP32 CUDA kernels (`k_goes_pass1_parallax` → `k_goes_pass2_invert` → `k_goes_pass3_voxels`, `3.68 ms` total).
+2. **Macro-Grid Cloud-Proximity Pre-Screening (`--skip-clear 1`):**
+   Collapses the GPU macro-grid majorant into a 2D cloud-presence mask and skips Sentinel-5P footprints whose 3×3 macro-cell neighborhood (`~24 × 24 km`) has zero cloud extinction, preventing wasted Monte Carlo photons on clear-sky pixels.
+3. **Two-Level L2-Resident Macro-Grid DDA (`64 × 64 × 16` = `256 KB`):**
+   Photons traverse clear sky in a single macro-step via exact integer **Amanatides–Woo 3D DDA** with synchronized `(ix, iy, iz, tmx, tmy, tmz)` empty-cell skipping, and switch to **Woodcock null-collision delta-tracking** inside cloudy macro-cells.
+4. **Correlated Equivalence-Theorem Simultaneous O₂-A/O₂-B Path-Length RT + Coupled Macro-Grid CRN:**
+   Every scattered photon simultaneously accumulates its 758 nm continuum, 760.6 nm O₂-A core, and 687/688 nm O₂-B weights along each 3D trajectory, while marching 3D and 1D trajectories through the identical virtual `(mx, my, mz)` macro-cell grid with shared PRNG seeds to cancel Monte Carlo variance.
 
 ---
 
-## Wired A/B Experiment: `cloud3d-gpu` → `disamar-gpu` on Real Sentinel-5P Orbit `39588`
+## Scientific Finding: Full-Orbit Sentinel-5P A/B Test (Why `cloud3d-gpu` Is Standalone)
 
-To test whether real 3D cloud radiative corrections actually improve satellite retrievals (not just synthetic benchmarks), we wired `--cloud3d <file.c3dc> --cloud3d-gain <g> --cloud3d-crop <0|1>` directly into [`disamar-gpu/swath_v2`](https://github.com/suzuenhasa/disamar-gpu) (`k_apply_cloud3d_correction`, 0 FP64 ops, unaltered TROPOMI radiometric noise `se[k]` for apples-to-apples `χ²`) and ran controlled A/B tests on **real Sentinel-5P TROPOMI Orbit `39588` (`2025-06-03 18:32:53 UTC`)** co-located within **<60 seconds** of the GOES-19 `18:31:17–18:33:54 UTC` Great Lakes scan (`512 × 512 km` centered at `44.5°N, 83.0°W`).
+We tested applying external geostationary GOES-19 `ΔR_3D = R_3D − R_1D` subtraction directly to real Sentinel-5P TROPOMI retrievals in [`disamar-gpu`](https://github.com/suzuenhasa/disamar-gpu) on **Orbit `39588` (`2025-06-03`)** — first on a tightly co-located `<60 s`-lag Great Lakes tile (`512 × 512 km`), and then honestly at **full pole-to-pole orbit scale**:
 
-### 1. Full 3-Band `C4-IPA` Bi-Layer AAC (`O₂-A + O₂-B + UV + --fit-cf 1 --fit-uv-ssa 1`, `N = 828` cloudy px)
+| Experiment Scale (Orbit `39588`) | Retrieval Mode | Sample `N` | Baseline 1D | `+ GOES-19 cloud3d (gain=1)` | Outcome |
+|---|---|---:|---|---|---|
+| **Local Tile (`<60 s` lag, Great Lakes)** | 3-Band `C4-IPA` Cloudy AAC | `828` | `CTH MAE = 1.35 km`, `Bright χ² = 217` | `CTH MAE = 1.26 km (-7%)`, `Bright χ² = 150 (-31%)` | Local tile helped sunlit walls, hurt shadow `χ²` (`213 → 506`) |
+| **Full Pole-to-Pole Orbit (`±5 min` Full Disk lag)** | Clear-Sky O₂-A ALH | `140,367` | `MAE = 0.429 km`, `r = 0.864`, `χ² = 30.3` | `MAE = 0.496 km`, `r = 0.799`, `χ² = 33.2` | **Degraded** |
+| **Full Pole-to-Pole Orbit (`±5 min` Full Disk lag)** | 3-Band `C4-IPA` Cloudy AAC | `87,955` | `CTH MAE = 0.761 km`, `r = 0.475`, `χ² = 459` | `CTH MAE = 0.927 km`, `r = 0.429`, `χ² = 595` | **Degraded** (`Bright χ² 382→263`, but `Shadow χ² 365→1,159`) |
 
-| 3D Radiative Regime | `N` | Baseline 1D (`gain=0`) | Old 1-Band O₂-A Only (`gain=1`) | **All-3-Band `C3DC` v2 (`gain=1`)** |
-|---|---:|---|---|---|
-| **All Cloudy AAC** | `828` | `CTH MAE = 1.35 km`, `χ² = 218.8` | `1.72 km` *(+27% worse)*, `χ² = 388.9` | **`1.26 km` (`-7%` better!)**, `χ² = 288.8` |
-| **3D Sunlit Cloud Walls** (`ΔR > +0.025`) | `275` | `χ² = 217.0`, `MAE = 1.26 km` | `χ² = 473.9` *(+118% worse!)* | **`χ² = 149.6` (`-31%` BETTER!!)** |
-| **3D Cloud Shadows** (`ΔR < -0.025`) | `275` | `MAE = 1.45 km`, `χ² = 213.0` | `MAE = 1.02 km`, `χ² = 890.2` | **`MAE = 1.23 km` (`-15%` better)**, `χ² = 506.4` |
-| **Moderate 3D** (`0.015..0.030`) | `157` | `MAE = 1.53 km` | `MAE = 1.26 km` | **`MAE = 1.29 km` (`-16%` better)** |
-| **Calm 1D** (`\|ΔR\| < 0.015`) | `178` | `MAE = 1.39 km` (`r=0.546`), `χ² = 217.5` | `MAE = 1.55 km` (`r=0.455`) | **`MAE = 0.99 km` (`-29%`, `r=0.567`)**, `χ² = 220.5` |
+**Why external geostationary subtraction fails at full-orbit scale:**
+1. **Cloud advection over `±5 min` geostationary Full Disk lag:** At `10–20 m/s` mid-level winds, clouds drift `3–6 km` between GOES-19 Full Disk scans and the TROPOMI overpass — an entire TROPOMI footprint, misaligning shadow and sunlit-wall edges.
+2. **Spectral mismatch:** 2-point `(758, 760.6 nm)` equivalence-theorem interpolation does not match all 127 line-by-line HITRAN O₂-A channels inside deep absorption cores, causing severe `χ²` blow-ups on shadowed pixels.
 
-### 2. Pure Band-6 O₂-A Broken-Cloud Bi-Layer (`N = 5,505` real TROPOMI pixels)
-
-| 3D Radiative Regime | `N` | Baseline 1D `med χ²` | `+ cloud3d` `med χ²` | Baseline 1D `CTH MAE` (`r` vs ESA L2) | `+ cloud3d` `CTH MAE` (`r` vs ESA L2) |
-|---|---:|---:|---:|---|---|
-| **Calm 1D** (`\|ΔR\| < 0.015`) | `3,013` | `58.55` | `59.73` | `0.93 km` (`0.521`) | `0.97 km` (`0.521`, untouched) |
-| **Strong 3D** (`\|ΔR\| > 0.030`) | `1,556` | `67.73` | `84.52` | `3.49 km` (`0.423`) | **`3.31 km` (`-5%`, `r = 0.450`)** |
-| **3D Cloud Shadow** (`ΔR < -0.025`) | `685` | `70.22` | `309.53` | `3.66 km` (`0.427`) | **`2.77 km` (`-24%`, `r = 0.463`)** |
-| **3D Sunlit Cloud Walls** (`ΔR > +0.025`) | `1,137` | `56.25` | **`45.28` (`-20%`)** | `3.33 km` (`0.424`) | `3.53 km` (`r = 0.430`, `g=0.5: 0.450`) |
-| **All Cloudy Pixels Combined** | `5,505` | `56.90` | `61.96` | `2.10 km` (`0.515`) | **`2.03 km` (`r = 0.523`, `g=0.5: 0.531`)** |
-
-### Honest Limitations & Remaining Scientific Challenges
-- **3D Shadow Spectral `χ²` vs Height Trade-Off:** Subtracting negative `ΔR_3D` on shadowed clouds restores true cloud brightness and cuts `CTH MAE` by `15–24%` (`3.66 → 2.77 km` Band-6; `1.45 → 1.23 km` 3-band `C4-IPA`), while increasing O₂-A core `χ²` because our 2-point `(continuum, core)` equivalence-theorem interpolation is an approximation to all 127 line-by-line HITRAN channels inside the deep O₂-A band.
-- **Clear-Sky Cloud-Adjacent ALH (`N = 3,130` vs KNMI `L2__AER_LH`):** All-pixel `med χ²` improves slightly (`59.74 → 58.66`) and Calm 1D stays rock-steady (`0.723 → 0.727 km`), while clear-sky ALH accuracy vs KNMI `L2__AER_LH` remains mixed (`0.765 → 0.797 km`) because KNMI is itself a **1D operational product** (not lidar ground truth) and ~60 s cloud advection + single-view cloud-base uncertainty add scatter on narrow `500 m` clear-sky shadow edges.
+Accordingly, the `--cloud3d` hook was cleanly removed from `disamar-gpu`, keeping **`cloud3d-gpu` as a clean standalone 3D volumetric cloud RT engine and visualizer**, while `disamar-gpu` focuses on pure single-satellite L1B retrieval accuracy.
 
 ---
 
 ## Interactive WebGL2 3D Cloud Viewer (`web/cloud3d_viewer.html`)
 
-Open **[`web/cloud3d_viewer.html`](web/cloud3d_viewer.html)** directly in any modern browser (Chrome, Edge, Firefox, Safari — completely self-contained `376 KB` file, zero internet or server required!).
+Open [Cloud3D](web/cloud3d_viewer.html) directly in a browser with WebGL 2 and DecompressionStream support. The file includes the cloud data and map, so it works offline.
 
-- **Embedded Real GOES-19 Volume:** `256 × 256 × 32` real Great Lakes cloud extinction field + Lake Huron/Michigan surface albedo (`zlib`-compressed inside the HTML).
-- **Draggable Split-Screen Wipe (`1D IPA ◀ | ▶ True 3D`):** Compare flat 1D Plane-Parallel column shading against true 3D volumetric ray-marched cloud shadows and sunlit cumulus walls in real time.
-- **Live Sun Elevation & Azimuth Sliders:** Drag the sun low (`15°–25°`) to watch exact-km 3D shadows sweep across the Great Lakes while the 1D side stays completely blind.
-- **`ΔR (3D − 1D)` Heatmap Toggle:** Visualize 3D cloud shadows (cyan/blue) vs 3D sunlit cloud walls (orange/red) directly on the 3D scene.
+The Great Lakes scene covers 512 × 512 km and extends to 16 km altitude. The viewer averages the reconstructed GOES-19 field into 512 × 512 × 32 cells, each 1 km wide and 500 m tall. Scale bars apply at the camera target. Drag to orbit, Shift-drag to pan and scroll or pinch to zoom.
+
+- **Explore** opens with low sunlight and optional illustrative cloud texture. Choose **Overpass** to restore the scene’s solar angles.
+- **Compare** lets you drag a divider between independent-column lighting (1D IPA) and 3D shadows. Both sides use the same cloud field without the added texture.
+- **Difference** highlights where the 3D view is darker in blue and brighter in orange. WebGL approximates the lighting for visualization. Use the CUDA solver for quantitative results.
+- **Display** controls quality, vertical scale, density, the basemap and the altitude ruler. The viewer uses a smaller preview during interaction and refines it when motion stops.
+
+To change the viewer, edit [the HTML template](scripts/cloud3d_viewer.html.in) and run `python3 scripts/build_3d_viewer.py` after building the scene. The [NASA Blue Marble](https://gibs.earthdata.nasa.gov/) image and [Natural Earth lake outlines](https://www.naturalearthdata.com/downloads/10m-physical-vectors/10m-lakes/) in `assets/` are for orientation only. They do not change the solver’s surface albedo.
 
 ---
 
-## Quick Start & Reproducible Pipeline
+## Quick Start & Reproducible Pipeline (Zero Python in Runtime!)
 
 ```bash
-# 1. Build Pure-FP32 CUDA Engine (verifies 0 GPU FP64 SASS instructions)
+# 1. Build Pure-FP32 CUDA Engine with native libhdf5 (verifies 0 GPU FP64 SASS instructions)
 ./build.sh
 
-# 2. Download co-located GOES-19 ABI L1B (C02 500m + C13 2km) from public NOAA AWS S3 (no auth)
-#    and reconstruct parallax-corrected 1024x1024x64 3D cloud volume (.c3d):
-python3 scripts/build_3d_cloud_scene.py
-
-# 3. Run GPU 3D Volumetric Monte Carlo RT + S5P TROPOMI footprint extraction + CPU benchmark:
+# 2. Run 100% Native C++/CUDA GOES-19 3D Parallax + Voxel Build + 67.1M-Photon 3D RT
+#    (Single command — reads raw NOAA GOES-19 ABI C02 & C13 NetCDF4 directly!)
 ./bin/cloud3d-gpu \
-  --scene out/goes19_orbit39588_scene.c3d \
-  --img-out out/goes19_orbit39588_rt.bin \
-  --s5p-out out/orbit39588_cloud3d_corr.c3dc \
-  --spp 64 --spp-s5p 1024 --cpu-bench 1
+  --goes-c02 data/OR_ABI-L1b-RadC-M6C02_*.nc \
+  --goes-c13 data/OR_ABI-L1b-RadC-M6C13_*.nc \
+  --lat 44.5 --lon -83.0 --dx 0.5 --dz 0.25 --ut 18.548 \
+  --spp 64 --img-out out/goes19_rt.bin --no-cpu
 
-# 4. Wire directly into disamar-gpu for controlled A/B experiments:
-python3 scripts/eval_orbit39588_ab.py
-
-# 5. Regenerate 6-panel comparison chart & standalone WebGL2 3D viewer:
-python3 scripts/plot_cloud3d_results.py
+# Optional: add --s5p-l1b <S5P_RA_BD6.nc> --skip-clear 1 to also trace screened TROPOMI footprints
+# Optional: add --scene-out out/goes19_orbit39588_scene.c3d to rebuild the offline WebGL2 viewer:
 python3 scripts/build_3d_viewer.py
 ```
 

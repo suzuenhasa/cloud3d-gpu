@@ -3,14 +3,9 @@ bin/
 *.o
 *.so
 
-# Large satellite datasets & binary volumes (reproducible via scripts/)
-data/*.nc
-data/*.bin
-out/*.c3d
-out/*.bin
-out/*.c3dc
-out/ab_orbit39588/
-out/*.json
+# Large satellite datasets & binary/runtime outputs
+data/
+out/
 
 # Python / OS caches
 __pycache__/
