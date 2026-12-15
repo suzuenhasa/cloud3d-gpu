@@ -13,6 +13,10 @@ Reconstructs real 3D volumetric cloud extinction grids (`1024 × 1024 × 64` vox
 
 ![cloud3d-gpu 6-Panel GOES-19 Great Lakes Comparison & Wired Orbit 39588 A/B Results](assets/cloud3d_goes19_comparison.png)
 
+### Spatial Satellite Comparison: 3-Band `disamar-gpu + cloud3d-gpu` vs ESA `L2__CLOUD` & KNMI `L2__AER_LH`
+
+![Sentinel-5P Orbit 39588 Great Lakes Spatial Render: 3-Band disamar-gpu + cloud3d-gpu vs ESA/KNMI](assets/orbit39588_disamar_cloud3d_vs_knmi.png)
+
 ---
 
 ## Highlights & Verified Benchmarks (NVIDIA RTX 2070, `sm_75`)
