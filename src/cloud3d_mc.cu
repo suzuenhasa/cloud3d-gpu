@@ -29,9 +29,13 @@ static constexpr float PI_F      = 3.14159265358979323846f;
 static constexpr float DEG2RAD_F = 0.017453292519943295f;
 static constexpr float CLD_G     = 0.85f;     // Liquid/mixed cloud Henyey-Greenstein asymmetry
 static constexpr float CLD_SSA   = 0.9999f;   // Near-conservative 758 nm cloud scattering
-static constexpr float TAU_RAY   = 0.0267f;   // Exact Rayleigh optical depth at 758 nm
-static constexpr float H_RAY_KM  = 8.0f;      // Hydrostatic scale height (km)
-static constexpr float TAU_O2A   = 1.65f;     // Effective O2-A core optical depth (760.6 nm)
+static constexpr float TAU_RAY     = 0.0267f;   // Exact Rayleigh optical depth at 758 nm (Band-6 O2-A)
+static constexpr float TAU_RAY_B5  = 0.0398f;   // Exact Rayleigh optical depth at 687 nm (Band-5 O2-B)
+static constexpr float TAU_RAY_388 = 0.4080f;   // Exact Rayleigh optical depth at 388 nm (Band-3 UV)
+static constexpr float TAU_RAY_354 = 0.6050f;   // Exact Rayleigh optical depth at 354 nm (Band-3 UV)
+static constexpr float H_RAY_KM    = 8.0f;      // Hydrostatic scale height (km)
+static constexpr float TAU_O2A     = 1.65f;     // Effective O2-A core optical depth (760.6 nm)
+static constexpr float TAU_O2B     = 0.36f;     // Effective O2-B core optical depth (688.0 nm)
 
 // Macro-grid dimensions for super-voxel DDA + Woodcock null-collision tracking
 // 16x16x4 fine voxels per macro-cell -> 64x64x16 macro-grid (256 KB -> 100% L2 resident!)
@@ -77,8 +81,21 @@ __host__ __device__ __forceinline__ float wrap_coord(float v, float L) {
     return (v >= L) ? 0.0f : v;
 }
 
-__host__ __device__ __forceinline__ float beta_ray_at(float z) {
-    return (TAU_RAY / H_RAY_KM) * expf(-fmaxf(0.0f, z) / H_RAY_KM);
+__host__ __device__ __forceinline__ float beta_ray_at(float z, float tau_ray_col = TAU_RAY) {
+    return (tau_ray_col / H_RAY_KM) * expf(-fmaxf(0.0f, z) / H_RAY_KM);
+}
+
+// Normalized hydrostatic scale-height path integral (int (1/H) exp(-z/H) ds) for exact correlated Rayleigh scaling
+__host__ __device__ __forceinline__ float ray_norm_seg(float z0, float z1, float ds) {
+    float dz = z1 - z0;
+    constexpr float inv_h = 1.0f / H_RAY_KM;
+    if (fabsf(dz) > 1e-4f) {
+        float e0 = expf(-fmaxf(0.0f, z0) * inv_h);
+        float e1 = expf(-fmaxf(0.0f, z1) * inv_h);
+        return fabsf(ds / dz) * fabsf(e0 - e1);
+    }
+    float zm = 0.5f * (z0 + z1);
+    return ds * inv_h * expf(-fmaxf(0.0f, zm) * inv_h);
 }
 
 // Exact hydrostatic Lorentz-pressure-broadened O2-A optical depth along segment z0 -> z1 of length ds
@@ -149,11 +166,11 @@ __host__ __device__ __forceinline__ float sample_ray_mu(uint64_t& rng) {
 __host__ __device__ __forceinline__ float trace_sun_tau(
     const Cloud3DGridDesc& g, bool mode_1d, int ix_lock, int iy_lock,
     float x, float y, float z, float sdx, float sdy, float sdz,
-    float& tau_o2a_out)
+    float& tau_o2a_out, float tau_ray_col = TAU_RAY)
 {
     if (z >= g.lz) { tau_o2a_out = 0.0f; return 0.0f; }
     // Analytic Rayleigh + O2-A optical depth from z to infinity along sun zenith sdz
-    float tau_ray = (TAU_RAY / sdz) * expf(-fmaxf(0.0f, z) / H_RAY_KM);
+    float tau_ray = (tau_ray_col / sdz) * expf(-fmaxf(0.0f, z) / H_RAY_KM);
     tau_o2a_out   = (TAU_O2A / sdz) * expf(-fmaxf(0.0f, z) * (2.0f / H_RAY_KM));
     float tau_cld = 0.0f;
 
@@ -283,27 +300,37 @@ __host__ __device__ __forceinline__ float trace_sun_tau(
     return tau_cld + tau_ray;
 }
 
-// Trace a single backward photon with Macro-Grid Woodcock Delta-Tracking + Correlated O2-A + Local Estimation!
+// Trace a single backward photon with Macro-Grid Woodcock Delta-Tracking + Correlated O2-A/O2-B + Local Estimation!
+// Supports arbitrary wavelength via tau_ray_col & alb_cap (NIR 758/687 nm OR UV 388/354 nm)!
 __host__ __device__ __forceinline__ void trace_photon_backward(
     const Cloud3DGridDesc& g, bool mode_1d,
     float x_ground, float y_ground,
     float sdx, float sdy, float sdz,
     float vdx, float vdy, float vdz,
     uint64_t& rng,
-    float& r_cont_out, float& r_o2a_out)
+    float& r_cont_out, float& r_o2a_out,
+    float tau_ray_col = TAU_RAY, float alb_cap = 1.0f,
+    float* r_b5c_out = nullptr, float* r_b5o_out = nullptr)
 {
     const int ix_lock = min(g.nx - 1, max(0, (int)(wrap_coord(x_ground, g.lx) / g.dx)));
     const int iy_lock = min(g.ny - 1, max(0, (int)(wrap_coord(y_ground, g.ly) / g.dx)));
 
     // Start at TOA aimed at ground target (x_ground, y_ground, 0) along downward ray d = -view_dir
-    float px = mode_1d ? x_ground : wrap_coord(x_ground + vdx * (g.lz / vdz), g.lx);
-    float py = mode_1d ? y_ground : wrap_coord(y_ground + vdy * (g.lz / vdz), g.ly);
+    // In 1D mode, march the identical virtual (px, py, mx, my) macro-grid path (plane-parallel translational invariance)
+    // while locking medium lookups to (ix_lock, iy_lock) -> exact Coupled Macro-Grid CRN (0.0000 clear-sky variance)!
+    float px = wrap_coord(x_ground + vdx * (g.lz / vdz), g.lx);
+    float py = wrap_coord(y_ground + vdy * (g.lz / vdz), g.ly);
     float pz = g.lz - 1e-4f;
     float dx = -vdx, dy = -vdy, dz = -vdz;
 
     float w_cont = 1.0f;
     float tau_o2_acc = 0.0f;
+    float ray_norm_acc = 0.0f;
     float acc_cont = 0.0f, acc_o2a = 0.0f;
+    float acc_b5c  = 0.0f, acc_b5o = 0.0f;
+    const bool do_b5 = (r_b5c_out != nullptr && r_b5o_out != nullptr);
+    constexpr float d_ray_b5 = TAU_RAY_B5 - TAU_RAY;
+    constexpr float o2b_ratio = TAU_O2B / TAU_O2A;
 
     const float inv_dx = 1.0f / g.dx, inv_dz = 1.0f / g.dz;
     const float inv_4mu0 = 0.25f / fmaxf(0.05f, sdz);
@@ -316,21 +343,23 @@ __host__ __device__ __forceinline__ void trace_photon_backward(
         float b_cld_hit  = 0.0f;
         float b_ray_hit  = 0.0f;
 
-        int mx = mode_1d ? (ix_lock / MX_STEP) : min(g.mnx - 1, max(0, (int)(px / g.mdx)));
-        int my = mode_1d ? (iy_lock / MY_STEP) : min(g.mny - 1, max(0, (int)(py / g.mdx)));
+        int mx = min(g.mnx - 1, max(0, (int)(px / g.mdx)));
+        int my = min(g.mny - 1, max(0, (int)(py / g.mdx)));
         int mz = min(g.mnz - 1, max(0, (int)(pz / g.mdz)));
 
         for (int mstep = 0; mstep < 256; ++mstep) {
             if (mz >= g.mnz || pz >= g.lz) { exited_top = true; break; }
             if (mz < 0 || pz <= 0.0f) { hit_ground = true; pz = 0.0f; break; }
 
-            float bm_cld = g.beta_maj[((size_t)mz * g.mny + my) * g.mnx + mx];
-            float bm_ray = beta_ray_at((float)(mz * MZ_STEP) * g.dz);
+            int qmx = mode_1d ? (ix_lock / MX_STEP) : mx;
+            int qmy = mode_1d ? (iy_lock / MY_STEP) : my;
+            float bm_cld = g.beta_maj[((size_t)mz * g.mny + qmy) * g.mnx + qmx];
+            float bm_ray = beta_ray_at((float)(mz * MZ_STEP) * g.dz, tau_ray_col);
             float b_maj  = bm_cld + bm_ray;
 
             // Exact distance to exit current macro-cell (mx, my, mz)
-            float tx = (!mode_1d && fabsf(dx) > 1e-7f) ? (((dx > 0.0f ? (mx + 1) * g.mdx : mx * g.mdx) - px) / dx) : 1e9f;
-            float ty = (!mode_1d && fabsf(dy) > 1e-7f) ? (((dy > 0.0f ? (my + 1) * g.mdx : my * g.mdx) - py) / dy) : 1e9f;
+            float tx = (fabsf(dx) > 1e-7f) ? (((dx > 0.0f ? (mx + 1) * g.mdx : mx * g.mdx) - px) / dx) : 1e9f;
+            float ty = (fabsf(dy) > 1e-7f) ? (((dy > 0.0f ? (my + 1) * g.mdx : my * g.mdx) - py) / dy) : 1e9f;
             float tz = (fabsf(dz) > 1e-7f) ? (((dz > 0.0f ? (mz + 1) * g.mdz : mz * g.mdz) - pz) / dz) : 1e9f;
             if (tx < 0.0f) tx = 0.0f;
             if (ty < 0.0f) ty = 0.0f;
@@ -344,11 +373,11 @@ __host__ __device__ __forceinline__ void trace_photon_backward(
             if (ds >= dt_exit) {
                 // Cross macro-cell boundary via exact integer index step (ZERO epsilon / ZERO ULP stall!)
                 float z_next = pz + dz * dt_exit;
-                tau_o2_acc += o2a_seg_tau(pz, fmaxf(0.0f, fminf(g.lz, z_next)), dt_exit);
-                if (!mode_1d) {
-                    px = wrap_coord(px + dx * dt_exit, g.lx);
-                    py = wrap_coord(py + dy * dt_exit, g.ly);
-                }
+                float zc = fmaxf(0.0f, fminf(g.lz, z_next));
+                tau_o2_acc += o2a_seg_tau(pz, zc, dt_exit);
+                if (do_b5) ray_norm_acc += ray_norm_seg(pz, zc, dt_exit);
+                px = wrap_coord(px + dx * dt_exit, g.lx);
+                py = wrap_coord(py + dy * dt_exit, g.ly);
                 pz = z_next;
                 if (tz <= tx && tz <= ty) {
                     if (dz > 0.0f) { ++mz; pz = (float)mz * g.mdz; }
@@ -368,7 +397,8 @@ __host__ __device__ __forceinline__ void trace_photon_backward(
             if (z_next <= 0.0f) {
                 float s_g = -pz / fminf(-1e-7f, dz);
                 tau_o2_acc += o2a_seg_tau(pz, 0.0f, s_g);
-                if (!mode_1d) { px = wrap_coord(px + dx * s_g, g.lx); py = wrap_coord(py + dy * s_g, g.ly); }
+                if (do_b5) ray_norm_acc += ray_norm_seg(pz, 0.0f, s_g);
+                px = wrap_coord(px + dx * s_g, g.lx); py = wrap_coord(py + dy * s_g, g.ly);
                 pz = 0.0f;
                 hit_ground = true;
                 break;
@@ -378,14 +408,15 @@ __host__ __device__ __forceinline__ void trace_photon_backward(
                 break;
             }
             tau_o2_acc += o2a_seg_tau(pz, z_next, ds);
-            if (!mode_1d) { px = wrap_coord(px + dx * ds, g.lx); py = wrap_coord(py + dy * ds, g.ly); }
+            if (do_b5) ray_norm_acc += ray_norm_seg(pz, z_next, ds);
+            px = wrap_coord(px + dx * ds, g.lx); py = wrap_coord(py + dy * ds, g.ly);
             pz = z_next;
 
             int ix = mode_1d ? ix_lock : min(g.nx - 1, max(0, (int)(px * inv_dx)));
             int iy = mode_1d ? iy_lock : min(g.ny - 1, max(0, (int)(py * inv_dx)));
             int iz = min(g.nz - 1, max(0, (int)(pz * inv_dz)));
             float bc = g.beta[((size_t)iz * g.ny + iy) * g.nx + ix];
-            float br = beta_ray_at(pz);
+            float br = beta_ray_at(pz, tau_ray_col);
             if (rand_u01(rng) * b_maj < (bc + br)) {
                 hit_scatter = true;
                 b_cld_hit = bc;
@@ -399,14 +430,21 @@ __host__ __device__ __forceinline__ void trace_photon_backward(
         if (hit_ground) {
             int ix = mode_1d ? ix_lock : min(g.nx - 1, max(0, (int)(px * inv_dx)));
             int iy = mode_1d ? iy_lock : min(g.ny - 1, max(0, (int)(py * inv_dx)));
-            float alb = g.surf_alb[(size_t)iy * g.nx + ix];
+            float alb = fminf(alb_cap, g.surf_alb[(size_t)iy * g.nx + ix]);
             // Local estimation from Lambertian ground toward sun
             float tau_o2_s = 0.0f;
-            float tau_s = trace_sun_tau(g, mode_1d, ix_lock, iy_lock, px, py, 1e-3f, sdx, sdy, sdz, tau_o2_s);
+            float tau_s = trace_sun_tau(g, mode_1d, ix_lock, iy_lock, px, py, 1e-3f, sdx, sdy, sdz, tau_o2_s, tau_ray_col);
             float T_sun = expf(-fminf(50.0f, tau_s));
             float contrib = w_cont * alb * T_sun;
+            float o2_tot = tau_o2_acc + tau_o2_s;
             acc_cont += contrib;
-            acc_o2a  += contrib * expf(-fminf(50.0f, tau_o2_acc + tau_o2_s));
+            acc_o2a  += contrib * expf(-fminf(50.0f, o2_tot));
+            if (do_b5) {
+                float ray_s = 1.0f / sdz;
+                float c_b5 = contrib * expf(-fminf(20.0f, d_ray_b5 * (ray_norm_acc + ray_s)));
+                acc_b5c += c_b5;
+                acc_b5o += c_b5 * expf(-fminf(50.0f, o2_tot * o2b_ratio));
+            }
 
             // Lambertian upward hemisphere bounce
             w_cont *= alb;
@@ -425,11 +463,18 @@ __host__ __device__ __forceinline__ void trace_photon_backward(
 
             // Local estimation toward sun
             float tau_o2_s = 0.0f;
-            float tau_s = trace_sun_tau(g, mode_1d, ix_lock, iy_lock, px, py, pz, sdx, sdy, sdz, tau_o2_s);
+            float tau_s = trace_sun_tau(g, mode_1d, ix_lock, iy_lock, px, py, pz, sdx, sdy, sdz, tau_o2_s, tau_ray_col);
             float T_sun = expf(-fminf(50.0f, tau_s));
             float contrib = w_cont * ssa * P_val * inv_4mu0 * T_sun;
+            float o2_tot = tau_o2_acc + tau_o2_s;
             acc_cont += contrib;
-            acc_o2a  += contrib * expf(-fminf(50.0f, tau_o2_acc + tau_o2_s));
+            acc_o2a  += contrib * expf(-fminf(50.0f, o2_tot));
+            if (do_b5) {
+                float ray_s = (1.0f / sdz) * expf(-fmaxf(0.0f, pz) / H_RAY_KM);
+                float c_b5 = contrib * expf(-fminf(20.0f, d_ray_b5 * (ray_norm_acc + ray_s)));
+                acc_b5c += c_b5;
+                acc_b5o += c_b5 * expf(-fminf(50.0f, o2_tot * o2b_ratio));
+            }
 
             // Sample new scattered direction
             w_cont *= ssa;
@@ -453,6 +498,10 @@ __host__ __device__ __forceinline__ void trace_photon_backward(
 
     r_cont_out = acc_cont;
     r_o2a_out  = acc_o2a;
+    if (do_b5) {
+        *r_b5c_out = acc_b5c;
+        *r_b5o_out = acc_b5o;
+    }
 }
 
 // Kernel 1: Full 2D image render (1024x1024 at 500 m) split across sample chunks to crush warp divergence!
@@ -487,14 +536,16 @@ __global__ void k_render_scene_mc(
     atomicAdd(&out_o2a[pid],  sum_o * inv_s);
 }
 
-// Kernel 2: Co-located Sentinel-5P TROPOMI footprints — 128 threads per footprint with SMEM reduction!
+// Kernel 2A: Co-located Sentinel-5P TROPOMI footprints (Band-6 O2-A + Band-5 O2-B simultaneously via exact per-photon CRN!)
 __global__ void k_render_s5p_footprints(
     Cloud3DGridDesc g, int n_s5p, int spp_per_px, uint64_t seed_base,
     const float* __restrict__ px_x_km, const float* __restrict__ px_y_km,
     const float* __restrict__ px_sza,  const float* __restrict__ px_vza,
     const float* __restrict__ px_saa,  const float* __restrict__ px_vaa,
     float* __restrict__ out_r3d_c, float* __restrict__ out_r1d_c,
-    float* __restrict__ out_r3d_o, float* __restrict__ out_r1d_o)
+    float* __restrict__ out_r3d_o, float* __restrict__ out_r1d_o,
+    float* __restrict__ out_b5_3c, float* __restrict__ out_b5_1c,
+    float* __restrict__ out_b5_3o, float* __restrict__ out_b5_1o)
 {
     int i = blockIdx.x;
     int tid = threadIdx.x;
@@ -509,6 +560,7 @@ __global__ void k_render_s5p_footprints(
     float yc = px_y_km[i] + 0.5f * g.ly;
 
     float s3c = 0.0f, s1c = 0.0f, s3o = 0.0f, s1o = 0.0f;
+    float b3c = 0.0f, b1c = 0.0f, b3o = 0.0f, b1o = 0.0f;
     for (int s = tid; s < spp_per_px; s += blockDim.x) {
         // Exact per-photon Common Random Numbers (CRN): eliminates uncorrelated MC variance on clear/calm pixels!
         uint64_t rng_p = seed_base ^ ((uint64_t)(i + 1) * 0xBF58476D1CE4E5B9ULL) ^ ((uint64_t)(s + 1) * 0x94D049BB133111EBULL);
@@ -520,28 +572,87 @@ __global__ void k_render_s5p_footprints(
 
         uint64_t rng3 = rng_p, rng1 = rng_p;
         float r3c = 0.0f, r3o = 0.0f, r1c = 0.0f, r1o = 0.0f;
-        trace_photon_backward(g, false, xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, rng3, r3c, r3o);
-        trace_photon_backward(g, true,  xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, rng1, r1c, r1o);
-        s3c += r3c; s3o += r3o;
-        s1c += r1c; s1o += r1o;
+        float t3c = 0.0f, t3o = 0.0f, t1c = 0.0f, t1o = 0.0f;
+        trace_photon_backward(g, false, xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, rng3, r3c, r3o, TAU_RAY, 1.0f, &t3c, &t3o);
+        trace_photon_backward(g, true,  xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, rng1, r1c, r1o, TAU_RAY, 1.0f, &t1c, &t1o);
+        s3c += r3c; s3o += r3o; s1c += r1c; s1o += r1o;
+        b3c += t3c; b3o += t3o; b1c += t1c; b1o += t1o;
     }
 
-    __shared__ float sm[4][128];
+    __shared__ float sm[8][128];
     sm[0][tid] = s3c; sm[1][tid] = s1c; sm[2][tid] = s3o; sm[3][tid] = s1o;
+    sm[4][tid] = b3c; sm[5][tid] = b1c; sm[6][tid] = b3o; sm[7][tid] = b1o;
     __syncthreads();
     for (int st = 64; st > 0; st >>= 1) {
         if (tid < st) {
-            sm[0][tid] += sm[0][tid + st]; sm[1][tid] += sm[1][tid + st];
-            sm[2][tid] += sm[2][tid + st]; sm[3][tid] += sm[3][tid + st];
+            for (int k = 0; k < 8; ++k) sm[k][tid] += sm[k][tid + st];
         }
         __syncthreads();
     }
     if (tid == 0) {
         float inv_s = 1.0f / (float)spp_per_px;
-        out_r3d_c[i] = sm[0][0] * inv_s;
-        out_r1d_c[i] = sm[1][0] * inv_s;
-        out_r3d_o[i] = sm[2][0] * inv_s;
-        out_r1d_o[i] = sm[3][0] * inv_s;
+        out_r3d_c[i] = sm[0][0] * inv_s; out_r1d_c[i] = sm[1][0] * inv_s;
+        out_r3d_o[i] = sm[2][0] * inv_s; out_r1d_o[i] = sm[3][0] * inv_s;
+        out_b5_3c[i] = sm[4][0] * inv_s; out_b5_1c[i] = sm[5][0] * inv_s;
+        out_b5_3o[i] = sm[6][0] * inv_s; out_b5_1o[i] = sm[7][0] * inv_s;
+    }
+}
+
+// Kernel 2B: Co-located Sentinel-5P TROPOMI footprints in Band-3 UV (354 nm & 388 nm with exact 3D Rayleigh + clouds!)
+__global__ void k_render_s5p_footprints_uv(
+    Cloud3DGridDesc g, int n_s5p, int spp_uv, uint64_t seed_base,
+    const float* __restrict__ px_x_km, const float* __restrict__ px_y_km,
+    const float* __restrict__ px_sza,  const float* __restrict__ px_vza,
+    const float* __restrict__ px_saa,  const float* __restrict__ px_vaa,
+    float* __restrict__ out_u354_3d, float* __restrict__ out_u354_1d,
+    float* __restrict__ out_u388_3d, float* __restrict__ out_u388_1d)
+{
+    int i = blockIdx.x;
+    int tid = threadIdx.x;
+    if (i >= n_s5p) return;
+
+    float sza = px_sza[i] * DEG2RAD_F, saa = px_saa[i] * DEG2RAD_F;
+    float vza = px_vza[i] * DEG2RAD_F, vaa = px_vaa[i] * DEG2RAD_F;
+    float sdx = sinf(sza) * sinf(saa), sdy = sinf(sza) * cosf(saa), sdz = fmaxf(0.05f, cosf(sza));
+    float vdx = sinf(vza) * sinf(vaa), vdy = sinf(vza) * cosf(vaa), vdz = fmaxf(0.05f, cosf(vza));
+
+    float xc = px_x_km[i] + 0.5f * g.lx;
+    float yc = px_y_km[i] + 0.5f * g.ly;
+
+    float s3_354 = 0.0f, s1_354 = 0.0f, s3_388 = 0.0f, s1_388 = 0.0f;
+    for (int s = tid; s < spp_uv; s += blockDim.x) {
+        uint64_t rng_p = seed_base ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)(s + 1) * 0xBF58476D1CE4E5B9ULL);
+        pcg32_next(rng_p);
+        float jx = (rand_u01(rng_p) - 0.5f) * 4.5f;
+        float jy = (rand_u01(rng_p) - 0.5f) * 4.5f;
+        float xg = wrap_coord(xc + jx, g.lx);
+        float yg = wrap_coord(yc + jy, g.ly);
+
+        float r3 = 0.0f, r1 = 0.0f, dummy = 0.0f;
+        uint64_t r3a = rng_p, r1a = rng_p;
+        trace_photon_backward(g, false, xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, r3a, r3, dummy, TAU_RAY_354, 0.05f);
+        trace_photon_backward(g, true,  xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, r1a, r1, dummy, TAU_RAY_354, 0.05f);
+        s3_354 += r3; s1_354 += r1;
+
+        uint64_t r3b = rng_p, r1b = rng_p;
+        trace_photon_backward(g, false, xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, r3b, r3, dummy, TAU_RAY_388, 0.05f);
+        trace_photon_backward(g, true,  xg, yg, sdx, sdy, sdz, vdx, vdy, vdz, r1b, r1, dummy, TAU_RAY_388, 0.05f);
+        s3_388 += r3; s1_388 += r1;
+    }
+
+    __shared__ float sm[4][128];
+    sm[0][tid] = s3_354; sm[1][tid] = s1_354; sm[2][tid] = s3_388; sm[3][tid] = s1_388;
+    __syncthreads();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st) {
+            for (int k = 0; k < 4; ++k) sm[k][tid] += sm[k][tid + st];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float inv_s = 1.0f / (float)spp_uv;
+        out_u354_3d[i] = sm[0][0] * inv_s; out_u354_1d[i] = sm[1][0] * inv_s;
+        out_u388_3d[i] = sm[2][0] * inv_s; out_u388_1d[i] = sm[3][0] * inv_s;
     }
 }
 
@@ -772,9 +883,11 @@ int main(int argc, char** argv) {
         printf("[CLOUD3D-GPU] Wrote 2D 3D-vs-1D fields to %s\n", img_out.c_str());
     }
 
-    // 4. Co-located Sentinel-5P TROPOMI Footprints (exact per-pixel viewing + solar geometry!)
+    // 4. Co-located Sentinel-5P TROPOMI Footprints — FULL 3-BAND (O2-A 758/760.6 + O2-B 687/688 + UV 354/388 nm)!
     float *d_sx, *d_sy, *d_ssza, *d_svza, *d_ssaa, *d_svaa;
     float *d_s3c, *d_s1c, *d_s3o, *d_s1o;
+    float *d_b5_3c, *d_b5_1c, *d_b5_3o, *d_b5_1o;
+    float *d_u354_3, *d_u354_1, *d_u388_3, *d_u388_1;
     auto upv = [](const std::vector<float>& v) {
         float* p; CUDA_CHECK(cudaMalloc(&p, v.size()*4));
         CUDA_CHECK(cudaMemcpy(p, v.data(), v.size()*4, cudaMemcpyHostToDevice));
@@ -784,29 +897,55 @@ int main(int argc, char** argv) {
     d_ssza = upv(s5p_sza); d_svza = upv(s5p_vza); d_ssaa = upv(s5p_saa); d_svaa = upv(s5p_vaa);
     CUDA_CHECK(cudaMalloc(&d_s3c, n_s5p * 4)); CUDA_CHECK(cudaMalloc(&d_s1c, n_s5p * 4));
     CUDA_CHECK(cudaMalloc(&d_s3o, n_s5p * 4)); CUDA_CHECK(cudaMalloc(&d_s1o, n_s5p * 4));
+    CUDA_CHECK(cudaMalloc(&d_b5_3c, n_s5p * 4)); CUDA_CHECK(cudaMalloc(&d_b5_1c, n_s5p * 4));
+    CUDA_CHECK(cudaMalloc(&d_b5_3o, n_s5p * 4)); CUDA_CHECK(cudaMalloc(&d_b5_1o, n_s5p * 4));
+    CUDA_CHECK(cudaMalloc(&d_u354_3, n_s5p * 4)); CUDA_CHECK(cudaMalloc(&d_u354_1, n_s5p * 4));
+    CUDA_CHECK(cudaMalloc(&d_u388_3, n_s5p * 4)); CUDA_CHECK(cudaMalloc(&d_u388_1, n_s5p * 4));
 
     CUDA_CHECK(cudaEventRecord(ev0));
     k_render_s5p_footprints<<<n_s5p, 128>>>(
         gd, n_s5p, spp_s5p, 3003ULL, d_sx, d_sy, d_ssza, d_svza, d_ssaa, d_svaa,
-        d_s3c, d_s1c, d_s3o, d_s1o);
+        d_s3c, d_s1c, d_s3o, d_s1o, d_b5_3c, d_b5_1c, d_b5_3o, d_b5_1o);
     CUDA_CHECK(cudaEventRecord(ev1));
     CUDA_CHECK(cudaEventSynchronize(ev1));
     float ms_s5p = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms_s5p, ev0, ev1));
-    printf("[CLOUD3D-GPU] Co-located %d S5P TROPOMI footprints (%d spp x 2 [3D+1D] = %.1fM photons) in %.3f s (%.2f M phot/s)\n",
+    printf("[CLOUD3D-GPU] S5P O2-A + O2-B (%d px x %d spp x 2 [3D+1D] = %.1fM photons) in %.3f s (%.2f M phot/s)\n",
            n_s5p, spp_s5p, 2.0 * n_s5p * spp_s5p / 1e6, ms_s5p * 1e-3, 2.0 * n_s5p * spp_s5p / (ms_s5p * 1e3));
 
+    int spp_uv = spp_s5p;
+    CUDA_CHECK(cudaEventRecord(ev0));
+    k_render_s5p_footprints_uv<<<n_s5p, 128>>>(
+        gd, n_s5p, spp_uv, 7007ULL, d_sx, d_sy, d_ssza, d_svza, d_ssaa, d_svaa,
+        d_u354_3, d_u354_1, d_u388_3, d_u388_1);
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms_uv = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms_uv, ev0, ev1));
+    printf("[CLOUD3D-GPU] S5P Band-3 UV 354+388nm (%d px x %d spp x 4 = %.1fM 3D Rayleigh+Cloud photons) in %.3f s (%.2f M phot/s)\n",
+           n_s5p, spp_uv, 4.0 * n_s5p * spp_uv / 1e6, ms_uv * 1e-3, 4.0 * n_s5p * spp_uv / (ms_uv * 1e3));
+
     std::vector<float> s3c(n_s5p), s1c(n_s5p), s3o(n_s5p), s1o(n_s5p);
+    std::vector<float> b5_3c(n_s5p), b5_1c(n_s5p), b5_3o(n_s5p), b5_1o(n_s5p);
+    std::vector<float> u354_3(n_s5p), u354_1(n_s5p), u388_3(n_s5p), u388_1(n_s5p);
     CUDA_CHECK(cudaMemcpy(s3c.data(), d_s3c, n_s5p * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(s1c.data(), d_s1c, n_s5p * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(s3o.data(), d_s3o, n_s5p * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(s1o.data(), d_s1o, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b5_3c.data(), d_b5_3c, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b5_1c.data(), d_b5_1c, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b5_3o.data(), d_b5_3o, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b5_1o.data(), d_b5_1o, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(u354_3.data(), d_u354_3, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(u354_1.data(), d_u354_1, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(u388_3.data(), d_u388_3, n_s5p * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(u388_1.data(), d_u388_1, n_s5p * 4, cudaMemcpyDeviceToHost));
 
-    // Export compact C3DC binary ready for disamar-swath-gpu --cloud3d!
+    // Export compact C3DC v2 (3-Band: O2-A + O2-B + UV) ready for disamar-swath-gpu --cloud3d!
     FILE* fs = fopen(s5p_out.c_str(), "wb");
     if (fs) {
-        // Magic "C3DC", version 1, n_s5p
-        uint32_t sh[3] = {0x43443343u, 1u, (uint32_t)n_s5p};
+        // Magic "C3DC", version 2 (3-band!), n_s5p
+        uint32_t sh[3] = {0x43443343u, 2u, (uint32_t)n_s5p};
         fwrite(sh, 4, 3, fs);
         fwrite(sc_idx.data(),  4, n_s5p, fs);
         fwrite(gx_idx.data(),  4, n_s5p, fs);
@@ -817,9 +956,17 @@ int main(int argc, char** argv) {
         fwrite(s1c.data(),     4, n_s5p, fs);
         fwrite(s3o.data(),     4, n_s5p, fs);
         fwrite(s1o.data(),     4, n_s5p, fs);
+        fwrite(b5_3c.data(),   4, n_s5p, fs);
+        fwrite(b5_1c.data(),   4, n_s5p, fs);
+        fwrite(b5_3o.data(),   4, n_s5p, fs);
+        fwrite(b5_1o.data(),   4, n_s5p, fs);
+        fwrite(u354_3.data(),  4, n_s5p, fs);
+        fwrite(u354_1.data(),  4, n_s5p, fs);
+        fwrite(u388_3.data(),  4, n_s5p, fs);
+        fwrite(u388_1.data(),  4, n_s5p, fs);
         fclose(fs);
-        printf("[CLOUD3D-GPU] Exported disamar-gpu 3D cloud correction table: %s (%d pixels, %.2f MB)\n",
-               s5p_out.c_str(), n_s5p, (double)(12 + n_s5p * 36) / 1e6);
+        printf("[CLOUD3D-GPU] Exported 3-BAND C3DC v2 correction table: %s (%d pixels, %.2f MB)\n",
+               s5p_out.c_str(), n_s5p, (double)(12 + n_s5p * 68) / 1e6);
     }
 
     // 5. Honest CPU baseline (1T & 8T OpenMP on exact same 3D DDA + Woodcock algorithm over 16,384 stratified pixels!)
@@ -861,5 +1008,7 @@ int main(int argc, char** argv) {
     cudaFree(d_r3c); cudaFree(d_r3o); cudaFree(d_r1c); cudaFree(d_r1o);
     cudaFree(d_sx); cudaFree(d_sy); cudaFree(d_ssza); cudaFree(d_svza); cudaFree(d_ssaa); cudaFree(d_svaa);
     cudaFree(d_s3c); cudaFree(d_s1c); cudaFree(d_s3o); cudaFree(d_s1o);
+    cudaFree(d_b5_3c); cudaFree(d_b5_1c); cudaFree(d_b5_3o); cudaFree(d_b5_1o);
+    cudaFree(d_u354_3); cudaFree(d_u354_1); cudaFree(d_u388_3); cudaFree(d_u388_1);
     return 0;
 }

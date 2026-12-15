@@ -97,9 +97,9 @@ def main():
     )
     fig.text(
         0.5, 0.928,
-        f"2025-06-03 18:32 UTC (parallax-corrected, <60s from S5P Orbit 39588)  |  1024×1024×64 voxels (512×512×16 km, 500 m)  |  "
-        f"RTX 2070: 23.5M 3D phot/s (263× vs 1T CPU, 45× vs 8T CPU)  |  0 GPU FP64 ops",
-        ha="center", fontsize=10.0, color="#7dd3fc"
+        f"2025-06-03 18:32 UTC (parallax-corrected, <60s from S5P Orbit 39588)  |  1024×1024×64 voxels (500 m)  |  "
+        f"All 3 Bands (O₂-A + O₂-B + UV) Coupled Macro-Grid CRN  |  RTX 2070: 23.0M phot/s (279× vs 1T CPU)  |  0 GPU FP64",
+        ha="center", fontsize=9.8, color="#7dd3fc"
     )
 
     ext = [-256, 256, -256, 256]
@@ -170,33 +170,36 @@ def main():
     cbE = plt.colorbar(sc, ax=ax, fraction=0.046, pad=0.03)
     cbE.set_label("Sub-pixel CF", fontsize=8.5)
 
-    # Panel F: Wired disamar-gpu + cloud3d-gpu Real Orbit 39588 A/B Results (N=5,505 clouds)
+    # Panel F: Wired 3-Band (O2-A + O2-B + UV) disamar-gpu + cloud3d-gpu Real Orbit 39588 A/B Results
     ax = axes[1, 2]
-    if ab_data is not None and "bilayer_o2a" in ab_data:
+    if ab_data is not None and "bilayer" in ab_data and "bilayer_o2a" in ab_data:
+        bl = ab_data["bilayer"]
         bo = ab_data["bilayer_o2a"]
         labels = [
-            "Calm 1D\nCTH MAE\n(km, N=3006)",
-            "Strong 3D\nCTH MAE\n(km, N=1577)",
-            "3D Shadow\nCTH MAE\n(km, N=716)",
-            "3D Bright\nχ² ÷ 10\n(N=1137)"
+            "3-Band C4-IPA\nAll Cloudy MAE\n(km, N=828)",
+            "3-Band C4-IPA\n3D Shadow MAE\n(km, N=275)",
+            "3-Band C4-IPA\n3D Bright χ²÷100\n(N=275)",
+            "Band-6 O₂-A\n3D Shadow MAE\n(km, N=685)"
         ]
         base_v = [
-            bo["Calm 1D (|dR|<0.015)"]["g0.0"]["cth_mae"],
-            bo["Strong 3D (|dR|>0.030)"]["g0.0"]["cth_mae"],
+            bl["All Cloudy AAC"]["g0.0"]["cth_mae"],
+            bl["3D Shadow (dR<-0.025)"]["g0.0"]["cth_mae"],
+            bl["3D Bright (dR>+0.025)"]["g0.0"]["med_chi2"] / 100.0,
             bo["3D Shadow (dR<-0.025)"]["g0.0"]["cth_mae"],
-            bo["3D Bright (dR>+0.025)"]["g0.0"]["med_chi2"] / 10.0,
         ]
         c3d_v = [
-            bo["Calm 1D (|dR|<0.015)"]["g1.0"]["cth_mae"],
-            bo["Strong 3D (|dR|>0.030)"]["g1.0"]["cth_mae"],
+            bl["All Cloudy AAC"]["g1.0"]["cth_mae"],
+            bl["3D Shadow (dR<-0.025)"]["g1.0"]["cth_mae"],
+            bl["3D Bright (dR>+0.025)"]["g1.0"]["med_chi2"] / 100.0,
             bo["3D Shadow (dR<-0.025)"]["g1.0"]["cth_mae"],
-            bo["3D Bright (dR>+0.025)"]["g1.0"]["med_chi2"] / 10.0,
         ]
-        deltas = ["+1%", "-10%", "-33%", "-24%"]
+        deltas = [
+            f"{100.0*(c-b)/b:+.0f}%" for b, c in zip(base_v, c3d_v)
+        ]
         x = np.arange(len(labels))
         w = 0.35
         b1 = ax.bar(x - w/2, base_v, w, color="#64748b", edgecolor="#94a3b8", label="1D DISAMAR-GPU (Baseline)")
-        b2 = ax.bar(x + w/2, c3d_v,  w, color="#38bdf8", edgecolor="#7dd3fc", label="+ cloud3d-gpu (--cloud3d)")
+        b2 = ax.bar(x + w/2, c3d_v,  w, color="#38bdf8", edgecolor="#7dd3fc", label="+ 3-Band cloud3d-gpu (v2)")
         ymax = max(base_v + c3d_v)
         for r1, r2, dl in zip(b1, b2, deltas):
             ax.text(r1.get_x() + r1.get_width()/2, r1.get_height() + 0.02 * ymax,
@@ -205,10 +208,10 @@ def main():
             ax.text(r2.get_x() + r2.get_width()/2, r2.get_height() + 0.02 * ymax,
                     f"{r2.get_height():.2f}\n({dl})", ha="center", va="bottom", fontsize=8.0, color=c_txt, fontweight="bold")
         ax.set_xticks(x)
-        ax.set_xticklabels(labels, fontsize=8.2)
-        ax.set_ylabel("Error / Reduced χ²÷10 (Lower = Better)")
-        ax.set_title("F. Wired disamar-gpu + cloud3d-gpu A/B Test (Orbit 39588)\nBand-6 O₂-A Clouds (N=5,505): -33% Shadow MAE, -24% Bright χ²", fontsize=9.8, fontweight="bold", color="#f8fafc", pad=8)
-        ax.set_ylim(0, ymax * 1.28)
+        ax.set_xticklabels(labels, fontsize=8.0)
+        ax.set_ylabel("CTH MAE (km) / χ²÷100 (Lower = Better)")
+        ax.set_title("F. Wired 3-Band disamar-gpu + cloud3d-gpu A/B (Orbit 39588)\n3-Band Bright χ² -31%, All-Cloud MAE -7%, Shadow MAE -15%/-24%", fontsize=9.5, fontweight="bold", color="#f8fafc", pad=8)
+        ax.set_ylim(0, ymax * 1.30)
         ax.legend(loc="upper left", fontsize=8.0, framealpha=0.85, facecolor="#0f172a", edgecolor="#475569")
         ax.grid(axis="y", color="#1e293b", ls="--", lw=0.7)
     else:

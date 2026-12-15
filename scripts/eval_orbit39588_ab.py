@@ -38,7 +38,7 @@ UV_BIN = f"{SWATH_DIR}/cache/orbit39588_uv5.bin"
 def load_c3dc(path):
     with open(path, "rb") as f:
         magic, ver, n = struct.unpack("<3I", f.read(12))
-        assert magic == 0x43443343 and ver == 1
+        assert magic == 0x43443343 and ver in (1, 2)
         sc  = np.frombuffer(f.read(n * 4), dtype=np.int32)
         gx  = np.frombuffer(f.read(n * 4), dtype=np.int32)
         cf  = np.frombuffer(f.read(n * 4), dtype=np.float32)
@@ -48,11 +48,25 @@ def load_c3dc(path):
         r1c = np.frombuffer(f.read(n * 4), dtype=np.float32)
         r3o = np.frombuffer(f.read(n * 4), dtype=np.float32)
         r1o = np.frombuffer(f.read(n * 4), dtype=np.float32)
-    return {
-        "sc": sc, "gx": gx, "cf": cf, "cod": cod, "cth": cth,
-        "dR_c": r3c - r1c, "dR_o": r3o - r1o,
-        "r3c": r3c, "r1c": r1c, "r3o": r3o, "r1o": r1o,
-    }
+        out = {
+            "ver": ver, "sc": sc, "gx": gx, "cf": cf, "cod": cod, "cth": cth,
+            "dR_c": r3c - r1c, "dR_o": r3o - r1o,
+            "r3c": r3c, "r1c": r1c, "r3o": r3o, "r1o": r1o,
+        }
+        if ver == 2:
+            b5_3c = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            b5_1c = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            b5_3o = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            b5_1o = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            u354_3 = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            u354_1 = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            u388_3 = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            u388_1 = np.frombuffer(f.read(n * 4), dtype=np.float32)
+            out["dR_b5c"] = b5_3c - b5_1c
+            out["dR_b5o"] = b5_3o - b5_1o
+            out["dR_u354"] = u354_3 - u354_1
+            out["dR_u388"] = u388_3 - u388_1
+    return out
 
 
 def run_cmd(cmd, tag):
